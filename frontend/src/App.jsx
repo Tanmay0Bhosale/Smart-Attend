@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState}from'react';
 import{LayoutDashboard,UserPlus,CalendarDays,FileSpreadsheet,Camera,Users,BookOpen,LogOut,Play,Pause,Square,RefreshCw,Download,ArrowRight,CheckCircle2}from'lucide-react';
-import api from'./api';\nimport { getFaceDescriptor, loadFaceModels } from './face';
+import api from './api';
+import { getFaceDescriptor, loadFaceModels } from './face';
 const months=['January','February','March','April','May','June','July','August','September','October','November','December'];
 export default function App(){
 const[token,setToken]=useState(localStorage.getItem('token')),[user,setUser]=useState(null),[email,setEmail]=useState('admin@smartattend.com'),[password,setPassword]=useState('ChangeMe123!'),[page,setPage]=useState('dashboard');
