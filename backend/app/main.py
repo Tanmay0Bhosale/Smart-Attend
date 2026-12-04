@@ -1,7 +1,7 @@
 from datetime import datetime, timezone, date, time as dt_time
 from zoneinfo import ZoneInfo
-import io, csv
-import numpy as np
+import io, csv, math, struct
+from pydantic import BaseModel, Field
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -12,7 +12,7 @@ from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from . import models, schemas
 from .security import hash_password, verify_password, create_token, current_user, require_roles
-from .face_engine import embedding_from_bytes, compare
+
 
 app = FastAPI(title="SmartAttend API", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in settings.cors_origins.split(",")], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -68,18 +68,46 @@ def create_student(data:schemas.StudentIn, db:Session=Depends(get_db), user=Depe
 def students(db:Session=Depends(get_db), user=Depends(current_user)):
     return db.query(models.Student).filter_by(is_active=True).all()
 
+class FaceDescriptorIn(BaseModel):
+    descriptor: list[float] = Field(..., min_length=128, max_length=128)
+
+
+FACE_MODEL_ID = "face-api-ssd-mobilenetv1-128"
+
+
+def validate_descriptor(values: list[float]) -> bytes:
+    if len(values) != 128:
+        raise HTTPException(422, "Invalid face descriptor. Expected 128 values.")
+    if not all(math.isfinite(float(value)) for value in values):
+        raise HTTPException(422, "Face descriptor contains invalid numbers.")
+    return struct.pack("<128f", *[float(value) for value in values])
+
+
+def descriptor_distance(left: bytes, right: bytes) -> float:
+    if len(left) != 512 or len(right) != 512:
+        return 999.0
+    a = struct.unpack("<128f", left)
+    b = struct.unpack("<128f", right)
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
 @app.post("/api/faces/{student_id}/enroll")
-async def enroll_face(student_id:int, image:UploadFile=File(...), db:Session=Depends(get_db), user=Depends(require_roles("admin"))):
-    student=db.get(models.Student,student_id)
-    if not student: raise HTTPException(404,"Student not found")
-    raw=await image.read()
-    try: vec=embedding_from_bytes(raw)
-    except Exception as e: raise HTTPException(422,str(e))
-    face=db.query(models.FaceEmbedding).filter_by(student_id=student_id).first()
-    if face: face.vector=vec.tobytes(); face.model_name=settings.face_model_name
-    else: db.add(models.FaceEmbedding(student_id=student_id,vector=vec.tobytes(),model_name=settings.face_model_name))
+def enroll_face(student_id: int, data: FaceDescriptorIn,
+                db: Session = Depends(get_db), user=Depends(require_roles("admin"))):
+    student = db.get(models.Student, student_id)
+    if not student:
+        raise HTTPException(404, "Student not found")
+    vector = validate_descriptor(data.descriptor)
+    face = db.query(models.FaceEmbedding).filter_by(student_id=student_id).first()
+    if face:
+        face.vector = vector
+        face.model_name = FACE_MODEL_ID
+    else:
+        db.add(models.FaceEmbedding(
+            student_id=student_id, vector=vector, model_name=FACE_MODEL_ID
+        ))
     db.commit()
-    return {"message":"Face enrollment saved","student_id":student_id}
+    return {"message": "Face enrollment saved", "student_id": student_id}
 
 @app.delete("/api/faces/{student_id}")
 def delete_face(student_id:int, db:Session=Depends(get_db), user=Depends(require_roles("admin"))):
@@ -123,31 +151,81 @@ def list_sessions(db:Session=Depends(get_db),user=Depends(current_user)):
     return [{"id":s.id,"class_id":s.class_id,"subject":s.subject,"status":s.status,"started_at":s.started_at} for s in db.query(models.AttendanceSession).order_by(models.AttendanceSession.id.desc()).limit(100).all()]
 
 @app.post("/api/recognition/{session_id}")
-async def recognize(session_id:int,image:UploadFile=File(...),db:Session=Depends(get_db),user=Depends(require_roles("admin","teacher"))):
-    session=get_session_or_404(session_id,db)
-    if session.status!="active": raise HTTPException(409,"Attendance session is not active")
-    try: probe=embedding_from_bytes(await image.read())
-    except Exception as e: return {"result":"RETRY","message":str(e)}
-    candidates=db.query(models.Student,models.FaceEmbedding).join(models.FaceEmbedding).filter(models.Student.class_id==session.class_id,models.Student.section==db.query(models.Classroom.section).filter_by(id=session.class_id).scalar_subquery(),models.Student.is_active==True).all()
-    best=None; score=-1.0
-    for student,face in candidates:
-        candidate=np.frombuffer(face.vector,dtype=np.float32)
-        sim=compare(probe,candidate)
-        if sim>score: best,score=student,sim
-    if best is None or score<settings.face_match_threshold:
-        return {"result":"UNKNOWN","message":"Unknown person – student not registered","similarity":round(score,3)}
-    existing=db.query(models.AttendanceRecord).filter_by(session_id=session_id,student_id=best.id).first()
+def recognize(session_id: int, data: FaceDescriptorIn,
+              db: Session = Depends(get_db), user=Depends(require_roles("admin", "teacher"))):
+    session = get_session_or_404(session_id, db)
+    if session.status != "active":
+        raise HTTPException(409, "Attendance session is not active")
+
+    probe = validate_descriptor(data.descriptor)
+    candidates = (
+        db.query(models.Student, models.FaceEmbedding)
+        .join(models.FaceEmbedding)
+        .filter(
+            models.Student.class_id == session.class_id,
+            models.Student.is_active == True,
+            models.FaceEmbedding.model_name == FACE_MODEL_ID,
+        )
+        .all()
+    )
+
+    best_student = None
+    best_distance = float("inf")
+    for student, face in candidates:
+        distance = descriptor_distance(probe, face.vector)
+        if distance < best_distance:
+            best_student, best_distance = student, distance
+
+    # face-api.js commonly uses 0.6 as a starting Euclidean-distance threshold.
+    # Validate/tune this threshold with real classroom lighting and camera tests.
+    if best_student is None or best_distance > 0.60:
+        return {
+            "result": "UNKNOWN",
+            "message": "No matching enrolled student found",
+            "distance": round(best_distance, 3) if best_student else None,
+        }
+
+    existing = db.query(models.AttendanceRecord).filter_by(
+        session_id=session_id, student_id=best_student.id
+    ).first()
     if existing:
-        return {"result":"ALREADY_MARKED","student":best.full_name,"roll_number":best.roll_number,"status":existing.status,"marked_at":existing.marked_at,"similarity":round(score,3)}
-    record=models.AttendanceRecord(session_id=session_id,student_id=best.id,status="PRESENT",source="FACE")
+        return {
+            "result": "ALREADY_MARKED",
+            "student": best_student.full_name,
+            "roll_number": best_student.roll_number,
+            "status": existing.status,
+            "marked_at": existing.marked_at,
+            "distance": round(best_distance, 3),
+        }
+
+    record = models.AttendanceRecord(
+        session_id=session_id, student_id=best_student.id,
+        status="PRESENT", source="FACE"
+    )
     db.add(record)
-    try: db.commit()
+    try:
+        db.commit()
     except IntegrityError:
         db.rollback()
-        existing=db.query(models.AttendanceRecord).filter_by(session_id=session_id,student_id=best.id).first()
-        return {"result":"ALREADY_MARKED","student":best.full_name,"roll_number":best.roll_number,"status":existing.status,"marked_at":existing.marked_at}
+        existing = db.query(models.AttendanceRecord).filter_by(
+            session_id=session_id, student_id=best_student.id
+        ).first()
+        return {
+            "result": "ALREADY_MARKED",
+            "student": best_student.full_name,
+            "roll_number": best_student.roll_number,
+            "status": existing.status,
+            "marked_at": existing.marked_at,
+        }
     db.refresh(record)
-    return {"result":"MARKED","student":best.full_name,"roll_number":best.roll_number,"status":"PRESENT","marked_at":record.marked_at,"similarity":round(score,3)}
+    return {
+        "result": "MARKED",
+        "student": best_student.full_name,
+        "roll_number": best_student.roll_number,
+        "status": "PRESENT",
+        "marked_at": record.marked_at,
+        "distance": round(best_distance, 3),
+    }
 
 @app.get("/api/attendance/session/{sid}")
 def session_attendance(sid:int,db:Session=Depends(get_db),user=Depends(current_user)):
